@@ -1,3 +1,18 @@
 .streamlit/secrets.toml
 __pycache__/
 *.pyc
+
+# 써니사무실 런타임 파일
+office/status.json
+office/status.json.tmp
+office/mock.err.log
+office/answers/
+office/answers.jsonl
+office/*.log
+office/state/
+output/
+office/decisions/
+office/decisions.jsonl
+office/routines/
+office/supervisor.log
+office/supervisor.log

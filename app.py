@@ -88,6 +88,13 @@ TABOOLA_ACCOUNT_ID    = _secret("TABOOLA_ACCOUNT_ID")
 TABOOLA_OAUTH_URL     = "https://backstage.taboola.com/backstage/oauth/token"
 TABOOLA_API_BASE      = "https://backstage.taboola.com/backstage/api/1.0"
 
+# ---- ChatGPT (OpenAI Ads) ----
+# 데일리/위클리 러너(sabangnet-daily-auto)와 같은 규칙: DA/전환/모바일 고정, 광고비 = 총비용 × 1.1
+OPENAI_ADS_API_KEY = _secret("OPENAI_ADS_API_KEY")
+OPENAI_ADS_API     = "https://api.ads.openai.com/v1/ad_account/insights"
+GPT_MEDIA = "챗GPT"
+GPT_MEDIA_DIV, GPT_CAMP_TYPE, GPT_DEVICE = "DA", "전환", "모바일"   # API 에 기기 구분이 없어 모바일로 고정
+
 
 
 NAVER_BASE_URL = "https://api.searchad.naver.com"
@@ -131,8 +138,10 @@ BS_CONTRACTS = {
     "풀필먼트_BS_PC(2026)": ("2026-06-21", "2026-12-31", Decimal("2100000") * Decimal("1.1") / Decimal("90")),
     "풀필먼트_BS_MO(2026)": ("2026-06-21", "2026-12-31", Decimal("2400000") * Decimal("1.1") / Decimal("90")),
     # ── 와이즈트래커 2차 프로모션 (2026-10-17 ~ 2027-01-14, 90일 기준), 표기 VAT- → ×1.1 ──
-    "와이즈트래커_BS_PC(2026)": ("2026-10-17", "2027-01-14", Decimal("2550000") * Decimal("1.1") / Decimal("90")),
-    "와이즈트래커_BS_MO(2026)": ("2026-10-17", "2027-01-14", Decimal("2700000") * Decimal("1.1") / Decimal("90")),
+    # PC는 계약 종료로 2026-11-11 캠페인 중지(11-11 노출 0) → 11-10 마지막 집행일
+    "와이즈트래커_BS_PC(2026)": ("2026-10-17", "2026-11-10", Decimal("2550000") * Decimal("1.1") / Decimal("90")),
+    # 모바일은 2026-10-30 계약 취소(10-29 마지막 집행일) → 이후 날짜는 행을 만들지 않음. 현재 PC만 집행
+    "와이즈트래커_BS_MO(2026)": ("2026-10-17", "2026-10-29", Decimal("2700000") * Decimal("1.1") / Decimal("90")),
 }
 
 # 하위호환: 캠페인 → 일별광고비(기간 무시한 단순 단가 조회용)
@@ -199,7 +208,7 @@ def calc_display_cost(row) -> int:
     cost = Decimal(str(row.get("총비용", 0) or 0))
     media = str(row.get("매체", ""))
 
-    if media == "구글":
+    if media in ("구글", GPT_MEDIA):
         val = cost * Decimal("1.1")
     elif media == "네이버":
         val = cost / Decimal("1.1")   # ✅ FIX: * → /
@@ -1638,6 +1647,66 @@ def get_meta_data(d_from, d_to, logs=None):
         logs.append(f"❌ META 오류: {e}\n{traceback.format_exc()}")
     return pd.DataFrame(rows), logs
 
+def get_chatgpt_data(d_from, d_to, logs=None):
+    """OpenAI Ads insights(광고×일) → 캠페인×일 행.
+    캠페인 이름(gpt_YYMMDD)에 서비스가 없어 광고그룹 이름으로 서비스를 정해 '_서비스' 열에 둔다."""
+    if logs is None:
+        logs = []
+    key = OPENAI_ADS_API_KEY
+    if not key:
+        logs.append("⚠️ ChatGPT 환경변수 없음 (OPENAI_ADS_API_KEY)")
+        return pd.DataFrame(), logs
+    params = [
+        ("aggregation_level", "ad"), ("time_granularity", "daily"),
+        ("time_ranges[]", json.dumps({"type": "date_range", "since": d_from, "until": d_to, "timezone": "Asia/Seoul"})),
+        ("limit", "2000"),
+    ] + [("fields[]", f) for f in ("metadata.readable_time", "campaign.name", "ad_group.name",
+                                   "ad.impressions", "ad.clicks", "ad.spend", "ad.conversions")]
+    pick = lambda it, *ks: next((it[k] for k in ks if it.get(k) not in (None, "")), None)
+    rows, after = [], None
+    try:
+        while True:
+            r = requests.get(OPENAI_ADS_API, headers={"Authorization": f"Bearer {key}"},
+                             params=params + ([("after", after)] if after else []), timeout=60)
+            if r.status_code != 200:
+                logs.append(f"❌ ChatGPT API 실패 status={r.status_code} body={r.text[:300].replace(key, '***')}")
+                return pd.DataFrame(), logs
+            j = r.json()
+            for it in j.get("data", []):
+                grp = str(pick(it, "ad_group_name", "ad_group.name") or "")
+                svc = assign_service_from_campaign(pd.Series([grp]))[0]
+                rows.append({
+                    "매체구분": GPT_MEDIA_DIV, "매체": GPT_MEDIA, "캠페인유형": GPT_CAMP_TYPE,
+                    "캠페인": str(pick(it, "campaign_name", "campaign.name") or ""),
+                    "날짜": str(pick(it, "readable_time", "metadata.readable_time") or "")[:10],
+                    "기기": GPT_DEVICE,
+                    "노출수": int(float(pick(it, "impressions", "ad.impressions") or 0)),
+                    "클릭수": int(float(pick(it, "clicks", "ad.clicks") or 0)),
+                    "총비용": float(pick(it, "spend", "ad.spend") or 0),
+                    "가입": float(pick(it, "conversions", "ad.conversions") or 0),
+                    "_서비스": svc,
+                })
+            if not j.get("has_more") or not j.get("last_id"):
+                break
+            after = j["last_id"]
+    except Exception as e:
+        logs.append(f"❌ ChatGPT 오류: {e}")
+        return pd.DataFrame(), logs
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df[(df["노출수"] > 0) | (df["총비용"] > 0)]
+    if df.empty:
+        logs.append("[ChatGPT] 기간 내 집행 없음")
+        return pd.DataFrame(), logs
+    # 광고 단위 → 캠페인×일×서비스로 합침 (한 캠페인에 서비스가 섞여도 서비스별로 나눠 집계)
+    keys = ["매체구분", "매체", "캠페인유형", "캠페인", "날짜", "기기", "_서비스"]
+    df = df.groupby(keys, as_index=False)[["노출수", "클릭수", "총비용", "가입"]].sum()
+    if (df["_서비스"] == "").any():
+        logs.append("⚠️ [ChatGPT] 광고그룹 이름으로 서비스를 정하지 못한 행이 있음 — 서비스 빈칸")
+    logs.append(f"[ChatGPT] 완료 rows={len(df)}")
+    return df, logs
+
+
 def parse_meta_raw(file_path, logs=None) -> pd.DataFrame:
     if logs is None:
         logs = []
@@ -1679,7 +1748,7 @@ def build_final_df(platform: str, d_from: str, d_to: str, tabula_file=None, nas_
     logs = []
 
     api_tasks = {}
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
         if "Google" in platform:
             api_tasks["Google"] = executor.submit(get_g_data, d_from, d_to, [])
         if "Naver" in platform:
@@ -1688,6 +1757,8 @@ def build_final_df(platform: str, d_from: str, d_to: str, tabula_file=None, nas_
             api_tasks["Meta"] = executor.submit(get_meta_data, d_from, d_to, [])
         if "Taboola" in platform:
             api_tasks["Taboola"] = executor.submit(get_taboola_data, d_from, d_to, [])
+        if "ChatGPT" in platform:
+            api_tasks["ChatGPT"] = executor.submit(get_chatgpt_data, d_from, d_to, [])
     taboola_api_ok = False
     for key, future in api_tasks.items():
         try:
@@ -1749,6 +1820,11 @@ def build_final_df(platform: str, d_from: str, d_to: str, tabula_file=None, nas_
 
     # ✅ ADN은 무조건 사방넷
     df.loc[df["매체"] == "ADN", "서비스"] = "사방넷"
+
+    # ✅ 챗GPT는 캠페인명에 서비스가 없어 광고그룹 이름으로 정한 값 사용
+    if "_서비스" in df.columns:
+        is_gpt = df["매체"].eq(GPT_MEDIA) & df["_서비스"].fillna("").ne("")
+        df.loc[is_gpt, "서비스"] = df.loc[is_gpt, "_서비스"]
 
     bs_keys = set(BS_DAILY_FEE_VAT_INCLUDED.keys())
     is_bs = df["캠페인"].isin(bs_keys)
@@ -2676,6 +2752,7 @@ def render_daily_dashboard(df: pd.DataFrame, df_prev=None, d1=None, d2=None):
         "블라인드":'<span class="badge-nas">블라인드</span>',
         "리멤버":'<span class="badge-nas">리멤버</span>',
         "ADN":   '<span class="badge-nas">ADN</span>',
+        "챗GPT": '<span class="badge-o">챗GPT</span>',
     }
 
     services_order = ["사방넷","사방넷미니","풀필먼트","와이즈트래커"]
@@ -2812,8 +2889,8 @@ with col_right:
     tab_daily, tab_kw = st.tabs(["📌 데일리 리포트", "🔎 키워드 성과"])
 
     with tab_daily:
-        platform = st.radio("플랫폼", ["Google", "Naver", "Meta", "Taboola", "Google+Naver", "Google+Naver+Meta", "Google+Naver+Meta+Taboola"],
-                            index=6, horizontal=True, key="daily_platform")
+        platform = st.radio("플랫폼", ["Google", "Naver", "Meta", "Taboola", "Google+Naver", "ChatGPT", "Google+Naver", "Google+Naver+Meta", "Google+Naver+Meta+Taboola+ChatGPT"],
+                            index=7, horizontal=True, key="daily_platform")
 
         preset = st.selectbox("기간", ["주간(월~일)", "어제", "지난 7일", "지난 30일", "이번 달", "직접선택"],
                               index=1, key="daily_preset")
