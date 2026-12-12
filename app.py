@@ -2889,7 +2889,7 @@ with col_right:
     tab_daily, tab_kw = st.tabs(["📌 데일리 리포트", "🔎 키워드 성과"])
 
     with tab_daily:
-        platform = st.radio("플랫폼", ["Google", "Naver", "Meta", "Taboola", "Google+Naver", "ChatGPT", "Google+Naver", "Google+Naver+Meta", "Google+Naver+Meta+Taboola+ChatGPT"],
+        platform = st.radio("플랫폼", ["Google", "Naver", "Meta", "Taboola", "ChatGPT", "Google+Naver", "Google+Naver+Meta", "Google+Naver+Meta+Taboola+ChatGPT"],
                             index=7, horizontal=True, key="daily_platform")
 
         preset = st.selectbox("기간", ["주간(월~일)", "어제", "지난 7일", "지난 30일", "이번 달", "직접선택"],
